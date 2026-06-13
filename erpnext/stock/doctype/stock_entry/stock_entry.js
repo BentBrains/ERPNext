@@ -5,6 +5,47 @@ frappe.provide("erpnext.accounts.dimensions");
 
 erpnext.landed_cost_taxes_and_charges.setup_triggers("Stock Entry");
 
+function set_quarantine_warehouse_queries(frm) {
+	frm.set_query("from_warehouse", () => source_warehouse_query(frm));
+
+	frm.set_query("s_warehouse", "items", function () {
+		// a Quality Control Release drains quarantine; everything else avoids it
+		if (frm.doc.purpose === "Quality Control Release") {
+			return {
+				filters: {
+					warehouse_type: "Quality",
+					is_group: 0,
+					company: frm.doc.company,
+				},
+			};
+		}
+		return source_warehouse_query(frm);
+	});
+
+	frm.set_query("t_warehouse", "items", function () {
+		// a Quality Control Release may also send rejected stock to a
+		// Rejected warehouse; everything else avoids both special types
+		if (frm.doc.purpose === "Quality Control Release") {
+			return {
+				filters: {
+					warehouse_type: ["!=", "Quality"],
+					is_group: 0,
+					company: frm.doc.company,
+				},
+			};
+		}
+		return erpnext.queries.warehouse(frm.doc);
+	});
+}
+
+function source_warehouse_query(frm) {
+	const query = erpnext.queries.source_warehouse(frm.doc);
+	if (frm.__sample_retention_warehouse) {
+		query.filters.push(["Warehouse", "name", "!=", frm.__sample_retention_warehouse]);
+	}
+	return query;
+}
+
 frappe.ui.form.on("Stock Entry", {
 	setup: function (frm) {
 		frm.ignore_doctypes_on_cancel_all = ["Serial and Batch Bundle"];
@@ -69,25 +110,11 @@ frappe.ui.form.on("Stock Entry", {
 			{ name: "Stock Settings" },
 			"sample_retention_warehouse",
 			(r) => {
-				if (r.sample_retention_warehouse) {
-					let filters = [
-						["Warehouse", "company", "=", frm.doc.company],
-						["Warehouse", "is_group", "=", 0],
-						["Warehouse", "name", "!=", r.sample_retention_warehouse],
-					];
-					frm.set_query("from_warehouse", function () {
-						return {
-							filters: filters,
-						};
-					});
-					frm.set_query("s_warehouse", "items", function () {
-						return {
-							filters: filters,
-						};
-					});
-				}
+				frm.__sample_retention_warehouse = r.sample_retention_warehouse;
 			}
 		);
+
+		set_quarantine_warehouse_queries(frm);
 
 		frm.set_query("batch_no", "items", function (doc, cdt, cdn) {
 			let item = locals[cdt][cdn];
@@ -197,11 +224,18 @@ frappe.ui.form.on("Stock Entry", {
 	},
 
 	setup_quality_inspection: function (frm) {
-		if (!frm.doc.inspection_required) {
-			return;
+		if (frm.doc.docstatus === 1 && frappe.model.can_create("Quality Inspection")) {
+			erpnext.utils.add_quality_control_lot_buttons(frm);
 		}
 
-		if (!frm.is_new() && frm.doc.docstatus === 0) {
+		// inspection requirements come from the item quality triggers, not the
+		// legacy inspection_required checkbox (which only Manufacture entries show)
+		if (
+			!frm.is_new() &&
+			frm.doc.docstatus === 0 &&
+			frm.doc.purpose !== "Quality Control Release" &&
+			frappe.model.can_create("Quality Inspection")
+		) {
 			frm.add_custom_button(
 				__("Quality Inspection(s)"),
 				() => {
@@ -223,7 +257,7 @@ frappe.ui.form.on("Stock Entry", {
 				child_row_reference: row.doc.name,
 				item_code: row.doc.item_code,
 				description: row.doc.description,
-				item_serial_no: row.doc.serial_no ? row.doc.serial_no.split("\n")[0] : null,
+				serial_no: row.doc.serial_no,
 				batch_no: row.doc.batch_no,
 			};
 		};
@@ -281,7 +315,11 @@ frappe.ui.form.on("Stock Entry", {
 		frm.trigger("toggle_warehouse_fields");
 		erpnext.toggle_serial_batch_fields(frm);
 
-		if (!frm.doc.docstatus && !frm.doc.subcontracting_inward_order) {
+		if (
+			!frm.doc.docstatus &&
+			!frm.doc.subcontracting_inward_order &&
+			frm.doc.purpose !== "Quality Control Release"
+		) {
 			frm.trigger("validate_purpose_consumption");
 			frm.add_custom_button(
 				__("Material Request"),
@@ -1175,6 +1213,13 @@ frappe.ui.form.on("Landed Cost Taxes and Charges", {
 });
 
 erpnext.stock.StockEntry = class StockEntry extends erpnext.stock.StockController {
+	setup_warehouse_query() {
+		super.setup_warehouse_query();
+		// the blanket warehouse query covers every Warehouse link on the form,
+		// clobbering the quarantine-aware pickers registered in setup
+		set_quarantine_warehouse_queries(this.frm);
+	}
+
 	setup() {
 		var me = this;
 

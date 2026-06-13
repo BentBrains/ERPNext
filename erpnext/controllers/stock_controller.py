@@ -48,8 +48,9 @@ class StockController(AccountsController):
 			for table_name in ["items", "packed_items", "supplied_items"]:
 				sbb.validate_duplicate_serial_and_batch_bundle(table_name)
 
-		if not self.get("is_return"):
-			self.validate_inspection()
+		# returns are inspectable too: a sales return brings stock back in and can
+		# carry its own (Inbound) quality triggers
+		self.validate_inspection()
 
 		sbb.validate_warehouse_of_sabb()
 		sbb.validate_serialized_batch()
@@ -331,9 +332,25 @@ class StockController(AccountsController):
 		)
 
 	def validate_inspection(self):
-		from erpnext.stock.services.quality_inspection_service import QualityInspectionService
+		from erpnext.stock.services.quality_quarantine import (
+			apply_quarantine_routing,
+			validate_quality_warehouse_usage,
+		)
+		from erpnext.stock.services.quality_trigger_resolution import (
+			enforce_inspection_points,
+			validate_inspected_serial_consistency,
+		)
 
-		return QualityInspectionService(self).validate_inspection()
+		# A Quality Control Release is itself the outcome of an inspection: routing
+		# it again would quarantine the released stock in a loop, and gating it
+		# would contradict the recorded decision.
+		if self.doctype == "Stock Entry" and self.get("purpose") == "Quality Control Release":
+			return
+
+		apply_quarantine_routing(self)
+		validate_quality_warehouse_usage(self)
+		enforce_inspection_points(self)
+		validate_inspected_serial_consistency(self)
 
 	def update_blanket_order(self):
 		blanket_orders = list(set([d.blanket_order for d in self.items if d.blanket_order]))
@@ -625,35 +642,59 @@ def repost_required_for_queue(doc: StockController) -> bool:
 
 @frappe.whitelist()
 def check_item_quality_inspection(doctype: str, docstatus: str | int, items: str | list[dict]):
-	from erpnext.stock.services.quality_inspection_service import INSPECTION_FIELDNAME_MAP
+	"""Annotate a document's items for the inspection dialog.
+
+	Every item is offered — inspection can be created ad hoc for items without a
+	trigger — with inspection_required marking the ones the triggers demand.
+	"""
+	from erpnext.stock.services.quality_trigger_resolution import (
+		get_sample_size,
+		get_trigger_for_doctype,
+	)
 
 	if isinstance(items, str):
 		items = json.loads(items)
 
-	inspection_fieldname = INSPECTION_FIELDNAME_MAP.get(doctype)
-	if inspection_fieldname is None:
-		return []
+	triggers = {}
+	child_doctype = "Stock Entry Detail" if doctype == "Stock Entry" else doctype + " Item"
+	for item in items:
+		# returns carry negative quantities; inspection thinks in physical units
+		item["qty"] = abs(flt(item.get("qty")))
+		if doctype == "Goods Inward Note":
+			# only what still sits in custody, undecided, can be inspected —
+			# received units became stock, and earlier batch inspections keep
+			# their verdicts
+			from erpnext.stock.doctype.goods_inward_note.goods_inward_note import get_custody_verdicts
 
-	allow_after_transaction = cint(docstatus) == 1 and frappe.get_single_value(
-		"Stock Settings", "allow_to_make_quality_inspection_after_purchase_or_delivery"
-	)
+			in_custody = max(item["qty"] - flt(item.get("received_qty")), 0)
+			undecided = item["qty"]
+			if item.get("name"):
+				undecided = max(item["qty"] - get_custody_verdicts(item.get("name")).decided, 0)
+			item["qty"] = min(in_custody, undecided)
+		item_code = item.get("item_code")
+		if item_code not in triggers:
+			triggers[item_code] = get_trigger_for_doctype(item_code, doctype)
+		trigger = triggers[item_code]
 
-	if allow_after_transaction:
-		return items
+		item["inspection_required"] = bool(trigger)
+		item["inspection_basis"] = (trigger.inspection_basis if trigger else None) or "Sample"
+		# the trigger's sample size (fixed or percentage of the quantity) pre-fills
+		# the dialog; without one the core sample_quantity default stands
+		computed_sample = get_sample_size(trigger, item.get("qty"))
+		if computed_sample is not None:
+			item["sample_quantity"] = computed_sample
+		# the browser may hold a stale row (e.g. its inspection was cancelled since
+		# the form was loaded) — the database decides whether a link still exists
+		if item.get("name"):
+			item["quality_inspection"] = frappe.db.get_value(
+				child_doctype, item.get("name"), "quality_inspection"
+			)
+		if doctype == "Goods Inward Note" and item["qty"] > 0:
+			# a custody row may be inspected in batches: keep offering it while
+			# undecided units remain, past inspections notwithstanding
+			item["quality_inspection"] = None
 
-	item_codes = list({item.get("item_code") for item in items})
-
-	Item = frappe.qb.DocType("Item")
-	results = (
-		frappe.qb.from_(Item)
-		.select(Item.name)
-		.where((Item.name.isin(item_codes)) & (Item[inspection_fieldname] == 1))
-		.run(as_dict=True)
-	)
-
-	inspection_required_items = {row.name for row in results}
-
-	return [item for item in items if item.get("item_code") in inspection_required_items]
+	return items
 
 
 @frappe.whitelist()
@@ -663,9 +704,15 @@ def make_quality_inspections(
 	if isinstance(items, str):
 		items = json.loads(items)
 
+	from erpnext.stock.services.quality_trigger_resolution import get_inspection_basis
+
 	inspections = []
 	for item in items:
-		if flt(item.get("sample_size")) > flt(item.get("qty")):
+		# Each Quantity inspections record per-unit readings in a bundle; a sample
+		# size does not apply to them (resolved server-side, not trusted from the dialog)
+		each_quantity = get_inspection_basis(item.get("item_code"), doctype) == "Each Quantity"
+
+		if not each_quantity and flt(item.get("sample_size")) > abs(flt(item.get("qty"))):
 			frappe.throw(
 				_(
 					"{item_name}'s Sample Size ({sample_size}) cannot be greater than the Accepted Quantity ({accepted_quantity})"
@@ -686,8 +733,8 @@ def make_quality_inspections(
 				"reference_name": docname,
 				"item_code": item.get("item_code"),
 				"description": item.get("description"),
-				"sample_size": flt(item.get("sample_size")),
-				"item_serial_no": item.get("serial_no").split("\n")[0] if item.get("serial_no") else None,
+				"sample_size": 0 if each_quantity else flt(item.get("sample_size")),
+				"serial_no": item.get("serial_no"),
 				"batch_no": item.get("batch_no"),
 				"child_row_reference": item.get("child_row_reference"),
 			}

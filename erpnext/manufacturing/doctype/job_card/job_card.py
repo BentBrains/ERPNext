@@ -844,11 +844,17 @@ class JobCard(Document):
 		self.set_transferred_qty()
 
 	def validate_inspection(self):
-		bom_inspection_required = frappe.get_value("BOM", self.bom_no, "inspection_required")
-		operation_inspection_required = frappe.get_value(
-			"Work Order Operation", self.operation_id, "quality_inspection_required"
-		)
-		if not (bom_inspection_required and operation_inspection_required):
+		"""Operation-level quality control for semi-finished goods.
+
+		Driven by the BOM (inspection_required) and the Work Order Operation
+		(quality_inspection_required) — distinct from the stock-level Item
+		Quality Triggers, which govern stock movements rather than operations.
+		"""
+		if not (self.bom_no and self.operation_id):
+			return
+		if not frappe.get_value("BOM", self.bom_no, "inspection_required"):
+			return
+		if not frappe.get_value("Work Order Operation", self.operation_id, "quality_inspection_required"):
 			return
 
 		if not self.quality_inspection:
@@ -858,38 +864,27 @@ class JobCard(Document):
 				).format(get_link_to_form("Item", self.finished_good), bold(self.name))
 			)
 
-		action_submit, action_reject = frappe.get_single_value(
-			"Stock Settings",
-			["action_if_quality_inspection_is_not_submitted", "action_if_quality_inspection_is_rejected"],
-		)
-
 		qa_status, docstatus = frappe.get_value(
 			"Quality Inspection", self.quality_inspection, ["status", "docstatus"]
 		)
 		if docstatus != 1:
-			self.handle_unsubmitted_inspection(action_submit)
+			frappe.throw(
+				_("Quality Inspection {0} is not submitted for the item: {1}").format(
+					get_link_to_form("Quality Inspection", self.quality_inspection),
+					get_link_to_form("Item", self.finished_good),
+				),
+				title=_("Inspection Submission"),
+				exc=QualityInspectionNotSubmittedError,
+			)
 		elif qa_status == "Rejected":
-			self.handle_rejected_inspection(action_reject)
-
-	def handle_unsubmitted_inspection(self, action_submit):
-		message = _("Quality Inspection {0} is not submitted for the item: {1}").format(
-			get_link_to_form("Quality Inspection", self.quality_inspection),
-			get_link_to_form("Item", self.finished_good),
-		)
-		if action_submit == "Stop":
-			frappe.throw(message, title=_("Inspection Submission"), exc=QualityInspectionNotSubmittedError)
-		else:
-			frappe.msgprint(message, alert=True, indicator="orange")
-
-	def handle_rejected_inspection(self, action_reject):
-		message = _("Quality Inspection {0} is rejected for the item: {1}").format(
-			get_link_to_form("Quality Inspection", self.quality_inspection),
-			get_link_to_form("Item", self.finished_good),
-		)
-		if action_reject == "Stop":
-			frappe.throw(message, title=_("Inspection Rejected"), exc=QualityInspectionRejectedError)
-		else:
-			frappe.msgprint(message, alert=True, indicator="orange")
+			frappe.throw(
+				_("Quality Inspection {0} is rejected for the item: {1}").format(
+					get_link_to_form("Quality Inspection", self.quality_inspection),
+					get_link_to_form("Item", self.finished_good),
+				),
+				title=_("Inspection Rejected"),
+				exc=QualityInspectionRejectedError,
+			)
 
 	def validate_transfer_qty(self):
 		if (

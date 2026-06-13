@@ -167,6 +167,32 @@ $.extend(erpnext.queries, {
 			filters: [
 				["Warehouse", "company", "in", ["", cstr(doc.company)]],
 				["Warehouse", "is_group", "=", 0],
+				// quarantine is entered by routing and left by release/return, and
+				// rejected stock by its dedicated fields — neither is an ordinary pick
+				["Warehouse", "warehouse_type", "not in", ["Quality", "Rejected"]],
+			],
+		};
+	},
+
+	source_warehouse: function (doc) {
+		return {
+			filters: [
+				["Warehouse", "company", "in", ["", cstr(doc.company)]],
+				["Warehouse", "is_group", "=", 0],
+				// quarantine only leaves through a release or return — but rejected
+				// stock moved to a Rejected warehouse re-enters normal flows there
+				// (scrap, rework, sale as scrap), so outbound picks may offer it
+				["Warehouse", "warehouse_type", "!=", "Quality"],
+			],
+		};
+	},
+
+	rejected_warehouse: function (doc) {
+		return {
+			filters: [
+				["Warehouse", "company", "in", ["", cstr(doc.company)]],
+				["Warehouse", "is_group", "=", 0],
+				["Warehouse", "warehouse_type", "=", "Rejected"],
 			],
 		};
 	},

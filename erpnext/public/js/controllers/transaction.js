@@ -391,7 +391,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		const me = this;
 		if (
 			!this.frm.is_new() &&
-			(this.frm.doc.docstatus === 0 || this.frm.doc.__onload?.allow_to_make_qc_after_submission) &&
+			this.frm.doc.docstatus === 0 &&
 			frappe.model.can_create("Quality Inspection") &&
 			show_qc_button
 		) {
@@ -402,6 +402,10 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 				},
 				__("Create")
 			);
+		}
+
+		if (this.frm.doc.docstatus === 1 && frappe.model.can_create("Quality Inspection")) {
+			erpnext.utils.add_quality_control_lot_buttons(this.frm);
 		}
 
 		const inspection_type = ["Purchase Receipt", "Purchase Invoice", "Subcontracting Receipt"].includes(
@@ -420,7 +424,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 				child_row_reference: row.doc.name,
 				item_code: row.doc.item_code,
 				description: row.doc.description,
-				item_serial_no: row.doc.serial_no ? row.doc.serial_no.split("\n")[0] : null,
+				serial_no: row.doc.serial_no,
 				batch_no: row.doc.batch_no,
 			};
 		};
@@ -2840,53 +2844,56 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 						hidden: true,
 					},
 					{
-						fieldtype: "Read Only",
+						fieldtype: "Data",
 						fieldname: "item_code",
 						label: __("Item Code"),
 						in_list_view: true,
+						read_only: true,
+						columns: 5,
 					},
 					{
-						fieldtype: "Read Only",
+						fieldtype: "Data",
 						fieldname: "item_name",
 						label: __("Item Name"),
 						in_list_view: true,
+						read_only: true,
+						columns: 5,
 					},
+					// the rest rides along unseen — quantities and sample sizes
+					// are reviewed on the draft inspections themselves
 					{
 						fieldtype: "Float",
 						fieldname: "qty",
-						label: __("Accepted Quantity"),
-						in_list_view: true,
-						read_only: true,
+						hidden: true,
 					},
 					{
 						fieldtype: "Float",
 						fieldname: "sample_size",
-						label: __("Sample Size"),
-						reqd: true,
-						in_list_view: true,
+						hidden: true,
+					},
+					{
+						fieldtype: "Data",
+						fieldname: "inspection_basis",
+						hidden: true,
 					},
 					{
 						fieldtype: "Data",
 						fieldname: "description",
-						label: __("Description"),
 						hidden: true,
 					},
 					{
 						fieldtype: "Data",
 						fieldname: "serial_no",
-						label: __("Serial No"),
 						hidden: true,
 					},
 					{
 						fieldtype: "Data",
 						fieldname: "batch_no",
-						label: __("Batch No"),
 						hidden: true,
 					},
 					{
 						fieldtype: "Data",
 						fieldname: "child_row_reference",
-						label: __("Child Row Reference"),
 						hidden: true,
 					},
 				],
@@ -2901,7 +2908,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			: "Outgoing";
 		const dialog = new frappe.ui.Dialog({
 			title: __("Select Items for Quality Inspection"),
-			size: "extra-large",
+			size: "large",
 			fields: fields,
 			primary_action: function () {
 				const data = dialog.get_values();
@@ -2944,34 +2951,22 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			},
 			freeze: true,
 			callback: function (r) {
-				if (r.message.length == 0) {
-					let type = inspection_type === "Incoming" ? "Purchase" : "Delivery";
-					let fieldname =
-						inspection_type === "Incoming"
-							? "Inspection Required before Purchase"
-							: "Inspection Required before Delivery";
-
-					frappe.msgprint({
-						title: __("Quality Inspection Not Configured"),
-						message: __(`Enable <b>{0}</b> on the Item master to proceed with {1} inspection.`, [
-							fieldname,
-							type,
-						]),
-					});
-					return;
-				}
-
-				r.message.forEach((item) => {
+				(r.message || []).forEach((item) => {
 					if (me.has_inspection_required(item)) {
 						let dialog_items = dialog.fields_dict.items;
 						dialog_items.df.data.push({
+							// rows the triggers demand start checked; the rest can be
+							// ticked for an ad-hoc inspection
+							__checked: item.inspection_required ? 1 : 0,
 							item_code: item.item_code,
 							item_name: item.item_name,
 							qty: item.qty,
 							description: item.description,
 							serial_no: item.serial_no,
 							batch_no: item.batch_no,
-							sample_size: item.sample_quantity,
+							sample_size:
+								item.inspection_basis === "Each Quantity" ? null : item.sample_quantity,
+							inspection_basis: item.inspection_basis,
 							child_row_reference: item.name,
 						});
 						dialog_items.grid.refresh();
